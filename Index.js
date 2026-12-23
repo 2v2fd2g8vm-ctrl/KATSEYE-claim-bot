@@ -1,4 +1,5 @@
 
+
 require("dotenv").config();
 
 const fs = require("node:fs");
@@ -18,6 +19,7 @@ const {
   ActivityType,
 } = require("discord.js");
 
+// CONFIGURATION
 const TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
 const GUILD_ID = process.env.GUILD_ID || "";
@@ -76,13 +78,23 @@ function guildState(guildId) {
       isOpen: false,
       channelId: null,
       panelMessageId: null,
+      backupMessageId: null,
       claims: {},
       backups: [],
       finalSent: false,
     };
   }
 
-  return data.guilds[guildId];
+  // Support existing saved data
+  const state = data.guilds[guildId];
+
+  if (!state.backups) state.backups = [];
+  if (!state.claims) state.claims = {};
+  if (state.backupMessageId === undefined) {
+    state.backupMessageId = null;
+  }
+
+  return state;
 }
 
 function userHasMember(state, userId) {
@@ -103,7 +115,7 @@ function allMembersClaimed(state) {
   );
 }
 
-// BUTTONS
+// MAIN MEMBER BUTTONS
 function memberRows(state) {
   const memberRow = new ActionRowBuilder();
 
@@ -114,15 +126,26 @@ function memberRows(state) {
       new ButtonBuilder()
         .setCustomId(`member:${member.name}`)
         .setLabel(
-          claim ? `${member.name} — TAKEN` : member.name
+          claim
+            ? `${member.name} — TAKEN`
+            : member.name
         )
         .setStyle(
-          claim ? ButtonStyle.Success : ButtonStyle.Secondary
+          claim
+            ? ButtonStyle.Success
+            : ButtonStyle.Secondary
         )
-        .setDisabled(!state.isOpen || Boolean(claim))
+        .setDisabled(
+          !state.isOpen || Boolean(claim)
+        )
     );
   });
 
+  return [memberRow];
+}
+
+// BACKUP BUTTON
+function backupRows(state) {
   const backupRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId("backup:claim")
@@ -131,36 +154,22 @@ function memberRows(state) {
       )
       .setStyle(ButtonStyle.Primary)
       .setDisabled(
-        !state.isOpen || state.backups.length >= BACKUP_LIMIT
+        !state.isOpen ||
+        state.backups.length >= BACKUP_LIMIT
       )
   );
 
-  return [memberRow, backupRow];
+  return [backupRow];
 }
 
-// EMBEDS
-function panelEmbeds(state) {
-  const mainLines = MEMBERS.map(member => {
-    const claim = state.claims[member.name];
-
-    return claim
-      ? `**${member.name}** — <@${claim.userId}>`
-      : `**${member.name}** — Available`;
-  });
-
-  const backupLines = state.backups.length
-    ? state.backups.map(
-        (backup, index) =>
-          `**Backup ${index + 1}:** <@${backup.userId}>`
-      ).join("\n")
-    : "No backup spots have been claimed yet.";
-
-  const main = new EmbedBuilder()
+// MAIN MEMBER EMBED
+function mainEmbed(state) {
+  return new EmbedBuilder()
     .setColor(0xB9A1E8)
     .setTitle("CLAIM YOUR ROLE BELOW")
     .setDescription(
-      "Choose one member below. Each person can claim only one spot.\n\n" +
-      mainLines.join("\n")
+      "Click a button below to claim a member. " +
+      "Each person may claim only one spot. Choose wisely!"
     )
     .setImage(MAIN_IMAGE_URL)
     .setFooter({
@@ -168,36 +177,64 @@ function panelEmbeds(state) {
         ? "Claiming is OPEN."
         : "Claiming is currently closed. The host will open it soon."
     });
+}
 
-  const backup = new EmbedBuilder()
+// BACKUP EMBED
+function backupEmbed(state) {
+  const backupLines = state.backups.length
+    ? state.backups.map(
+        (backup, index) =>
+          `**Backup ${index + 1}:** <@${backup.userId}>`
+      ).join("\n")
+    : "No backup spots have been claimed yet.";
+
+  return new EmbedBuilder()
     .setColor(0xB9A1E8)
     .setTitle("CLAIM BACKUPS HERE")
     .setDescription(
-      "Didn't get a member? Claim a backup spot instead. Main-member claimants cannot claim backups.\n\n" +
+      "Didn't get a member? Try for a backup spot! " +
+      "People who claimed a main member cannot claim a backup.\n\n" +
       backupLines
     )
     .setImage(BACKUP_IMAGE_URL);
-
-  return [main, backup];
 }
 
-// UPDATE PANEL
+// UPDATE BOTH PANELS
 async function updatePanel(client, guildId) {
   const state = guildState(guildId);
 
-  if (!state.channelId || !state.panelMessageId) return;
+  if (
+    !state.channelId ||
+    !state.panelMessageId ||
+    !state.backupMessageId
+  ) {
+    throw new Error("One or both panel message IDs are missing. Use /sendroles again.");
+  }
 
-  const channel = await client.channels.fetch(state.channelId);
+  const channel = await client.channels.fetch(
+    state.channelId
+  );
 
   if (!channel || !channel.isTextBased()) {
     throw new Error("Claim panel channel could not be found.");
   }
 
-  const message = await channel.messages.fetch(state.panelMessageId);
+  const mainMessage = await channel.messages.fetch(
+    state.panelMessageId
+  );
 
-  await message.edit({
-    embeds: panelEmbeds(state),
+  const backupMessage = await channel.messages.fetch(
+    state.backupMessageId
+  );
+
+  await mainMessage.edit({
+    embeds: [mainEmbed(state)],
     components: memberRows(state),
+  });
+
+  await backupMessage.edit({
+    embeds: [backupEmbed(state)],
+    components: backupRows(state),
   });
 }
 
@@ -223,34 +260,45 @@ function finalLineupText(state) {
   );
 }
 
-// COMMANDS
+// SLASH COMMANDS
 const commands = [
   new SlashCommandBuilder()
     .setName("sendroles")
-    .setDescription("Send the closed claiming panel")
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    .setDescription("Send the closed claiming panels")
+    .setDefaultMemberPermissions(
+      PermissionFlagsBits.ManageGuild
+    ),
 
   new SlashCommandBuilder()
     .setName("openroles")
     .setDescription("Open member and backup claiming")
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    .setDefaultMemberPermissions(
+      PermissionFlagsBits.ManageGuild
+    ),
 
   new SlashCommandBuilder()
     .setName("closeroles")
     .setDescription("Close claiming")
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    .setDefaultMemberPermissions(
+      PermissionFlagsBits.ManageGuild
+    ),
 
   new SlashCommandBuilder()
     .setName("claimstatus")
     .setDescription("View current claims")
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    .setDefaultMemberPermissions(
+      PermissionFlagsBits.ManageGuild
+    ),
 
   new SlashCommandBuilder()
     .setName("resetroles")
-    .setDescription("Reset all claims and close the panel")
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    .setDescription("Reset all claims and close the panels")
+    .setDefaultMemberPermissions(
+      PermissionFlagsBits.ManageGuild
+    ),
 ].map(command => command.toJSON());
 
+// DISCORD CLIENT
 const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
@@ -264,12 +312,14 @@ async function registerCommands() {
       Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID),
       { body: commands }
     );
+
     console.log("Server commands registered.");
   } else {
     await rest.put(
       Routes.applicationCommands(CLIENT_ID),
       { body: commands }
     );
+
     console.log("Global commands registered.");
   }
 }
@@ -293,10 +343,47 @@ client.once("ready", () => {
 // INTERACTIONS
 client.on("interactionCreate", async interaction => {
   try {
+    // SLASH COMMANDS
     if (interaction.isChatInputCommand()) {
       const state = guildState(interaction.guildId);
 
+      // SEND ROLES
       if (interaction.commandName === "sendroles") {
+        const channel = interaction.channel;
+
+        if (!channel || !channel.isTextBased()) {
+          await interaction.reply({
+            content: "This is not a valid text channel.",
+            ephemeral: true,
+          });
+          return;
+        }
+
+        const permissions = channel.permissionsFor(
+          client.user
+        );
+
+        const requiredPermissions = [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.EmbedLinks,
+          PermissionFlagsBits.ReadMessageHistory,
+        ];
+
+        if (
+          !permissions ||
+          !permissions.has(requiredPermissions)
+        ) {
+          await interaction.reply({
+            content:
+              "I don't have the required permissions in this channel. " +
+              "Please allow View Channel, Send Messages, Embed Links, " +
+              "and Read Message History.",
+            ephemeral: true,
+          });
+          return;
+        }
+
         const freshState = {
           ...state,
           isOpen: false,
@@ -304,14 +391,23 @@ client.on("interactionCreate", async interaction => {
           backups: [],
         };
 
-        const message = await interaction.channel.send({
-          embeds: panelEmbeds(freshState),
+        // SEND MAIN MEMBER PANEL
+        const mainMessage = await channel.send({
+          embeds: [mainEmbed(freshState)],
           components: memberRows(freshState),
         });
 
+        // SEND SEPARATE BACKUP PANEL
+        const backupMessage = await channel.send({
+          embeds: [backupEmbed(freshState)],
+          components: backupRows(freshState),
+        });
+
+        // SAVE PANEL INFORMATION
         state.isOpen = false;
         state.channelId = interaction.channelId;
-        state.panelMessageId = message.id;
+        state.panelMessageId = mainMessage.id;
+        state.backupMessageId = backupMessage.id;
         state.claims = {};
         state.backups = [];
         state.finalSent = false;
@@ -319,44 +415,58 @@ client.on("interactionCreate", async interaction => {
         saveData();
 
         await interaction.reply({
-          content: "Claim panel sent! Use /openroles when ready.",
+          content:
+            "Both claiming panels have been sent! " +
+            "Use /openroles when you're ready.",
           ephemeral: true,
         });
+
         return;
       }
 
-      if (!state.panelMessageId) {
+      // REQUIRE PANELS FIRST
+      if (!state.panelMessageId || !state.backupMessageId) {
         await interaction.reply({
-          content: "Use /sendroles first.",
+          content: "Use /sendroles first to create both panels.",
           ephemeral: true,
         });
         return;
       }
 
+      // OPEN ROLES
       if (interaction.commandName === "openroles") {
         state.isOpen = true;
+
         saveData();
+
         await updatePanel(client, interaction.guildId);
 
         await interaction.reply({
           content: "Claiming is now OPEN!",
           ephemeral: true,
         });
+
         return;
       }
 
+      // CLOSE ROLES
       if (interaction.commandName === "closeroles") {
         state.isOpen = false;
+
         saveData();
+
         await updatePanel(client, interaction.guildId);
 
         await interaction.reply({
-          content: "Claiming is now CLOSED. Existing claims were kept.",
+          content:
+            "Claiming is now CLOSED. Existing claims were kept.",
           ephemeral: true,
         });
+
         return;
       }
 
+      // RESET ROLES
       if (interaction.commandName === "resetroles") {
         state.isOpen = false;
         state.claims = {};
@@ -364,15 +474,18 @@ client.on("interactionCreate", async interaction => {
         state.finalSent = false;
 
         saveData();
+
         await updatePanel(client, interaction.guildId);
 
         await interaction.reply({
-          content: "Claims reset. The panel is closed.",
+          content: "Claims reset. Both panels are closed.",
           ephemeral: true,
         });
+
         return;
       }
 
+      // CLAIM STATUS
       if (interaction.commandName === "claimstatus") {
         const claimed = MEMBERS.filter(
           member => state.claims[member.name]
@@ -403,10 +516,12 @@ client.on("interactionCreate", async interaction => {
             backupList,
           ephemeral: true,
         });
+
         return;
       }
     }
 
+    // BUTTON INTERACTIONS
     if (interaction.isButton()) {
       const state = guildState(interaction.guildId);
 
@@ -418,6 +533,7 @@ client.on("interactionCreate", async interaction => {
         return;
       }
 
+      // MEMBER CLAIMS
       if (interaction.customId.startsWith("member:")) {
         const memberName = interaction.customId.slice(7);
 
@@ -465,18 +581,24 @@ client.on("interactionCreate", async interaction => {
 
         saveData();
 
-        await interaction.deferReply({ ephemeral: true });
+        await interaction.deferReply({
+          ephemeral: true,
+        });
+
         await updatePanel(client, interaction.guildId);
 
         await interaction.editReply(
           `Claim successful! You claimed **${memberName}**.`
         );
 
+        // AUTOMATIC FINAL LINEUP
         if (allMembersClaimed(state) && !state.finalSent) {
           state.finalSent = true;
           saveData();
 
-          const channel = await client.channels.fetch(state.channelId);
+          const channel = await client.channels.fetch(
+            state.channelId
+          );
 
           if (channel && channel.isTextBased()) {
             const userIds = [
@@ -497,9 +619,11 @@ client.on("interactionCreate", async interaction => {
             });
           }
         }
+
         return;
       }
 
+      // BACKUP CLAIMS
       if (interaction.customId === "backup:claim") {
         if (state.backups.length >= BACKUP_LIMIT) {
           await interaction.reply({
@@ -533,18 +657,24 @@ client.on("interactionCreate", async interaction => {
 
         saveData();
 
-        await interaction.deferReply({ ephemeral: true });
+        await interaction.deferReply({
+          ephemeral: true,
+        });
+
         await updatePanel(client, interaction.guildId);
 
         await interaction.editReply(
           `Backup spot claimed! ${state.backups.length}/${BACKUP_LIMIT}.`
         );
+
+        return;
       }
     }
   } catch (error) {
     console.error("INTERACTION ERROR:", error);
 
-    const message = "Something went wrong. Please ask an admin to check the bot logs.";
+    const message =
+      "Something went wrong. Please ask an admin to check the bot logs.";
 
     try {
       if (interaction.deferred || interaction.replied) {
@@ -559,7 +689,10 @@ client.on("interactionCreate", async interaction => {
         });
       }
     } catch (replyError) {
-      console.error("Could not send error reply:", replyError);
+      console.error(
+        "Could not send error reply:",
+        replyError
+      );
     }
   }
 });
