@@ -12,7 +12,6 @@ const {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  PermissionFlagsBits,
 } = require("discord.js");
 
 const fs = require("fs");
@@ -42,6 +41,7 @@ const PANELS = {
       Yoonchae: "<:yoonchae:1486650602368008313>",
     },
   },
+
   ot6: {
     title: "OT6",
     members: ["Daniela", "Lara", "Megan", "Sophia", "Yoonchae", "Manon"],
@@ -51,7 +51,6 @@ const PANELS = {
       Megan: "<:megan:1486650531131818097>",
       Sophia: "<:sophia:1486650564162093117>",
       Yoonchae: "<:yoonchae:1486650602368008313>",
-      // You can add Manon's custom emoji here later.
       Manon: "",
     },
   },
@@ -83,7 +82,9 @@ function saveDB() {
 }
 
 function getState(guildId, mode) {
-  if (!db.guilds[guildId]) db.guilds[guildId] = {};
+  if (!db.guilds[guildId]) {
+    db.guilds[guildId] = {};
+  }
 
   if (!db.guilds[guildId][mode]) {
     db.guilds[guildId][mode] = {
@@ -105,15 +106,22 @@ function getState(guildId, mode) {
       finalMessageId: null,
       backupFinalChannelId: null,
       backupFinalMessageId: null,
+
+      scheduledRolesOpenAt: null,
     };
   }
 
-  const s = db.guilds[guildId][mode];
+  const state = db.guilds[guildId][mode];
 
-  if (!s.claims) s.claims = {};
-  if (!Array.isArray(s.backups)) s.backups = [];
+  if (!state.claims) state.claims = {};
+  if (!Array.isArray(state.backups)) state.backups = [];
 
-  return s;
+  // Compatibility with older saved databases.
+  if (state.scheduledRolesOpenAt === undefined) {
+    state.scheduledRolesOpenAt = null;
+  }
+
+  return state;
 }
 
 // ================= CLIENT =================
@@ -122,17 +130,34 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
+const openingTimers = new Map();
+
 // ================= COMMANDS =================
 
 const commandDefinitions = [
   ["send5roles", "Send the OT5 member claiming panel."],
   ["send6roles", "Send the OT6 member claiming panel."],
+
   ["send5backup", "Send the OT5 backup claiming panel."],
   ["send6backup", "Send the OT6 backup claiming panel."],
-  ["send5membersandbackups", "Send both OT5 member and backup panels."],
-  ["send6membersandbackups", "Send both OT6 member and backup panels."],
+
+  ["send5membersandbackups", "Send both OT5 panels."],
+  ["send6membersandbackups", "Send both OT6 panels."],
+
   ["open5roles", "Open OT5 member claiming."],
   ["open6roles", "Open OT6 member claiming."],
+
+  ["openot5roles", "Open OT5 member claiming."],
+  ["openot6roles", "Open OT6 member claiming."],
+
+  ["openbackuproles", "Open the sent backup claiming panels."],
+
+  ["scheduleot5open", "Open OT5 automatically at the next :52."],
+  ["scheduleot6open", "Open OT6 automatically at the next :52."],
+
+  ["cancelot5open", "Cancel the scheduled OT5 opening."],
+  ["cancelot6open", "Cancel the scheduled OT6 opening."],
+
   ["reset5", "Reset OT5 member and backup claims."],
   ["reset6", "Reset OT6 member and backup claims."],
 ];
@@ -183,15 +208,20 @@ function isHost(interaction) {
 // ================= EMBEDS =================
 
 function rolesEmbed(mode, state) {
-  return new EmbedBuilder()
+  const embed = new EmbedBuilder()
     .setColor(0x2b2d31)
     .setTitle(`${PANELS[mode].title} MEMBER CLAIMS`)
     .setDescription(
       state.rolesOpen
         ? "Choose a member below to claim!"
         : "Member claiming is currently closed."
-    )
-    .setImage(MAIN_IMAGE_URL || null);
+    );
+
+  if (MAIN_IMAGE_URL) {
+    embed.setImage(MAIN_IMAGE_URL);
+  }
+
+  return embed;
 }
 
 function backupEmbed(mode, state) {
@@ -202,13 +232,20 @@ function backupEmbed(mode, state) {
           .join("\n")
       : "No backups claimed yet.";
 
-  return new EmbedBuilder()
+  const embed = new EmbedBuilder()
     .setColor(0x2b2d31)
     .setTitle(`${PANELS[mode].title} BACKUPS`)
     .setDescription(
-      `Claim a backup spot below!\n\n**Backups (${state.backups.length}/${BACKUP_LIMIT}):**\n${list}`
-    )
-    .setImage(BACKUP_IMAGE_URL || null);
+      state.backupOpen
+        ? `Claim a backup spot below!\n\n**Backups (${state.backups.length}/${BACKUP_LIMIT}):**\n${list}`
+        : `Backup claiming is currently closed.\n\n**Backups (${state.backups.length}/${BACKUP_LIMIT}):**\n${list}`
+    );
+
+  if (BACKUP_IMAGE_URL) {
+    embed.setImage(BACKUP_IMAGE_URL);
+  }
+
+  return embed;
 }
 
 // ================= BUTTONS =================
@@ -245,7 +282,9 @@ function backupButtons(mode, state) {
         .setCustomId(`backup:${mode}`)
         .setLabel(`Claim Backup (${state.backups.length}/${BACKUP_LIMIT})`)
         .setStyle(ButtonStyle.Secondary)
-        .setDisabled(!state.backupOpen || state.backups.length >= BACKUP_LIMIT)
+        .setDisabled(
+          !state.backupOpen || state.backups.length >= BACKUP_LIMIT
+        )
     ),
   ];
 }
@@ -254,10 +293,13 @@ function backupButtons(mode, state) {
 
 async function refreshRoles(guild, mode) {
   const state = getState(guild.id, mode);
+
   if (!state.rolesChannelId || !state.rolesMessageId) return;
 
   try {
     const channel = await guild.channels.fetch(state.rolesChannelId);
+    if (!channel || !channel.messages) return;
+
     const message = await channel.messages.fetch(state.rolesMessageId);
 
     await message.edit({
@@ -271,10 +313,13 @@ async function refreshRoles(guild, mode) {
 
 async function refreshBackups(guild, mode) {
   const state = getState(guild.id, mode);
+
   if (!state.backupChannelId || !state.backupMessageId) return;
 
   try {
     const channel = await guild.channels.fetch(state.backupChannelId);
+    if (!channel || !channel.messages) return;
+
     const message = await channel.messages.fetch(state.backupMessageId);
 
     await message.edit({
@@ -292,7 +337,14 @@ async function sendRoles(channel, guildId, mode, hostId) {
   const state = getState(guildId, mode);
 
   state.claims = {};
-  state.rolesOpen = true;
+
+  // IMPORTANT: New member panels ALWAYS start CLOSED.
+  state.rolesOpen = false;
+
+  // A new panel replaces any previous scheduled opening.
+  cancelOpeningTimer(guildId, mode);
+  state.scheduledRolesOpenAt = null;
+
   state.roleHostId = hostId;
   state.finalChannelId = null;
   state.finalMessageId = null;
@@ -304,6 +356,7 @@ async function sendRoles(channel, guildId, mode, hostId) {
 
   state.rolesChannelId = channel.id;
   state.rolesMessageId = message.id;
+
   saveDB();
 
   return message;
@@ -313,7 +366,10 @@ async function sendBackup(channel, guildId, mode, hostId) {
   const state = getState(guildId, mode);
 
   state.backups = [];
-  state.backupOpen = true;
+
+  // IMPORTANT: New backup panels ALWAYS start CLOSED.
+  state.backupOpen = false;
+
   state.backupHostId = hostId;
   state.backupFinalChannelId = null;
   state.backupFinalMessageId = null;
@@ -325,9 +381,143 @@ async function sendBackup(channel, guildId, mode, hostId) {
 
   state.backupChannelId = channel.id;
   state.backupMessageId = message.id;
+
   saveDB();
 
   return message;
+}
+
+// ================= SCHEDULED OPENING =================
+
+// Find the next local clock time ending in :52.
+function getNext52() {
+  const now = new Date();
+
+  const target = new Date(now);
+  target.setSeconds(0, 0);
+  target.setMinutes(52);
+
+  if (target.getTime() <= now.getTime()) {
+    target.setHours(target.getHours() + 1);
+  }
+
+  return target.getTime();
+}
+
+function cancelOpeningTimer(guildId, mode) {
+  const key = `${guildId}:${mode}`;
+  const timer = openingTimers.get(key);
+
+  if (timer) {
+    clearTimeout(timer);
+    openingTimers.delete(key);
+  }
+}
+
+function scheduleOpening(guildId, mode, timestamp) {
+  cancelOpeningTimer(guildId, mode);
+
+  const key = `${guildId}:${mode}`;
+
+  const runOpening = async () => {
+    const state = getState(guildId, mode);
+
+    if (!state.scheduledRolesOpenAt) {
+      openingTimers.delete(key);
+      return;
+    }
+
+    const remaining = state.scheduledRolesOpenAt - Date.now();
+
+    // If the bot restarted or the timer fired early, wait again.
+    if (remaining > 0) {
+      const timer = setTimeout(
+        runOpening,
+        Math.min(remaining, 2147483647)
+      );
+
+      openingTimers.set(key, timer);
+      return;
+    }
+
+    try {
+      const guild = await client.guilds.fetch(guildId);
+
+      state.rolesOpen = true;
+      state.scheduledRolesOpenAt = null;
+
+      saveDB();
+
+      await refreshRoles(guild, mode);
+
+      console.log(`${mode.toUpperCase()} member claiming opened automatically.`);
+    } catch (error) {
+      console.error("Scheduled opening failed:", error);
+    } finally {
+      openingTimers.delete(key);
+    }
+  };
+
+  const delay = Math.max(0, timestamp - Date.now());
+
+  const timer = setTimeout(
+    runOpening,
+    Math.min(delay, 2147483647)
+  );
+
+  openingTimers.set(key, timer);
+}
+
+async function scheduleModeOpening(guild, mode) {
+  const state = getState(guild.id, mode);
+
+  if (!state.rolesMessageId) {
+    return {
+      ok: false,
+      reason: `Send the ${PANELS[mode].title} member panel first!`,
+    };
+  }
+
+  if (state.rolesOpen) {
+    return {
+      ok: false,
+      reason: `${PANELS[mode].title} claiming is already open.`,
+    };
+  }
+
+  const timestamp = getNext52();
+
+  state.scheduledRolesOpenAt = timestamp;
+
+  saveDB();
+
+  scheduleOpening(guild.id, mode, timestamp);
+
+  const openingTime = new Date(timestamp).toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+  return {
+    ok: true,
+    time: openingTime,
+  };
+}
+
+async function cancelModeOpening(guild, mode) {
+  const state = getState(guild.id, mode);
+
+  if (!state.scheduledRolesOpenAt) {
+    return false;
+  }
+
+  cancelOpeningTimer(guild.id, mode);
+
+  state.scheduledRolesOpenAt = null;
+
+  saveDB();
+
+  return true;
 }
 
 // ================= FINAL MEMBER LINEUP =================
@@ -385,6 +575,7 @@ async function sendMemberFinal(guild, mode) {
   state.rolesOpen = false;
 
   saveDB();
+
   await refreshRoles(guild, mode);
 }
 
@@ -429,6 +620,7 @@ async function sendBackupFinal(guild, mode) {
   state.backupOpen = false;
 
   saveDB();
+
   await refreshBackups(guild, mode);
 }
 
@@ -468,6 +660,7 @@ async function editSavedMessage(guild, mode, type, newContent) {
     return { ok: true };
   } catch (error) {
     console.error("Could not edit final message:", error);
+
     return {
       ok: false,
       reason: "I couldn't find or edit the final message. Check my channel permissions.",
@@ -480,11 +673,16 @@ async function editSavedMessage(guild, mode, type, newContent) {
 async function resetMode(guild, mode) {
   const state = getState(guild.id, mode);
 
+  cancelOpeningTimer(guild.id, mode);
+
   state.claims = {};
   state.backups = [];
 
-  state.rolesOpen = Boolean(state.rolesMessageId);
-  state.backupOpen = Boolean(state.backupMessageId);
+  // IMPORTANT: Reset panels stay CLOSED.
+  state.rolesOpen = false;
+  state.backupOpen = false;
+
+  state.scheduledRolesOpenAt = null;
 
   state.finalChannelId = null;
   state.finalMessageId = null;
@@ -497,14 +695,14 @@ async function resetMode(guild, mode) {
   await refreshBackups(guild, mode);
 }
 
-// ================= INTERACTIONS =================
+// ================= BUTTON CLAIMS =================
 
 client.on("interactionCreate", async (interaction) => {
   try {
-    // BUTTONS
     if (interaction.isButton()) {
       if (!interaction.guild) return;
 
+      // MEMBER CLAIM BUTTONS
       if (interaction.customId.startsWith("member:")) {
         const [, mode, member] = interaction.customId.split(":");
         const state = getState(interaction.guild.id, mode);
@@ -525,7 +723,7 @@ client.on("interactionCreate", async (interaction) => {
 
         if (!state.rolesOpen) {
           return interaction.reply({
-            content: "Member claiming is closed.",
+            content: "Member claiming is currently closed.",
             ephemeral: true,
           });
         }
@@ -538,6 +736,7 @@ client.on("interactionCreate", async (interaction) => {
         }
 
         state.claims[member] = interaction.user.id;
+
         saveDB();
 
         await interaction.update({
@@ -546,9 +745,11 @@ client.on("interactionCreate", async (interaction) => {
         });
 
         await sendMemberFinal(interaction.guild, mode);
+
         return;
       }
 
+      // BACKUP CLAIM BUTTONS
       if (interaction.customId.startsWith("backup:")) {
         const [, mode] = interaction.customId.split(":");
         const state = getState(interaction.guild.id, mode);
@@ -569,7 +770,7 @@ client.on("interactionCreate", async (interaction) => {
 
         if (!state.backupOpen) {
           return interaction.reply({
-            content: "Backup claiming is closed.",
+            content: "Backup claiming is currently closed.",
             ephemeral: true,
           });
         }
@@ -589,6 +790,7 @@ client.on("interactionCreate", async (interaction) => {
         }
 
         state.backups.push(interaction.user.id);
+
         saveDB();
 
         await interaction.update({
@@ -597,11 +799,13 @@ client.on("interactionCreate", async (interaction) => {
         });
 
         await sendBackupFinal(interaction.guild, mode);
+
         return;
       }
     }
 
-    // SLASH COMMANDS
+    // ================= SLASH COMMANDS =================
+
     if (!interaction.isChatInputCommand()) return;
 
     if (!interaction.guild) {
@@ -638,57 +842,160 @@ client.on("interactionCreate", async (interaction) => {
       );
 
       return interaction.editReply(
-        result.ok ? "Final lineup message updated! 💗" : result.reason
+        result.ok
+          ? "Final lineup message updated! 💗"
+          : result.reason
       );
     }
 
-    // PANEL COMMANDS
     await interaction.deferReply({ ephemeral: true });
 
+    // SEND MEMBER PANELS — ALWAYS CLOSED
     if (command === "send5roles" || command === "send6roles") {
-      await sendRoles(channel, interaction.guild.id, mode, interaction.user.id);
-      return interaction.editReply(`${PANELS[mode].title} member panel sent!`);
+      await sendRoles(
+        channel,
+        interaction.guild.id,
+        mode,
+        interaction.user.id
+      );
+
+      return interaction.editReply(
+        `${PANELS[mode].title} member panel sent! Claiming is CLOSED.`
+      );
     }
 
+    // SEND BACKUP PANELS — ALWAYS CLOSED
     if (command === "send5backup" || command === "send6backup") {
-      await sendBackup(channel, interaction.guild.id, mode, interaction.user.id);
-      return interaction.editReply(`${PANELS[mode].title} backup panel sent!`);
+      await sendBackup(
+        channel,
+        interaction.guild.id,
+        mode,
+        interaction.user.id
+      );
+
+      return interaction.editReply(
+        `${PANELS[mode].title} backup panel sent! Claiming is CLOSED.`
+      );
     }
 
+    // SEND BOTH PANELS — BOTH CLOSED
     if (
       command === "send5membersandbackups" ||
       command === "send6membersandbackups"
     ) {
-      await sendRoles(channel, interaction.guild.id, mode, interaction.user.id);
-      await sendBackup(channel, interaction.guild.id, mode, interaction.user.id);
+      await sendRoles(
+        channel,
+        interaction.guild.id,
+        mode,
+        interaction.user.id
+      );
+
+      await sendBackup(
+        channel,
+        interaction.guild.id,
+        mode,
+        interaction.user.id
+      );
 
       return interaction.editReply(
-        `Both ${PANELS[mode].title} member and backup panels sent!`
+        `Both ${PANELS[mode].title} panels sent! Member and backup claiming are CLOSED.`
       );
     }
 
-    if (command === "open5roles" || command === "open6roles") {
+    // OPEN MEMBER PANEL IMMEDIATELY
+    if (
+      command === "open5roles" ||
+      command === "open6roles" ||
+      command === "openot5roles" ||
+      command === "openot6roles"
+    ) {
       const state = getState(interaction.guild.id, mode);
 
       if (!state.rolesMessageId) {
         return interaction.editReply("Send the member panel first!");
       }
 
+      cancelOpeningTimer(interaction.guild.id, mode);
+
+      state.scheduledRolesOpenAt = null;
       state.rolesOpen = true;
+
       saveDB();
 
       await refreshRoles(interaction.guild, mode);
 
       return interaction.editReply(
-        `${PANELS[mode].title} member claiming is now open!`
+        `${PANELS[mode].title} member claiming is now OPEN!`
       );
     }
 
+    // OPEN BOTH BACKUP PANELS
+    if (command === "openbackuproles") {
+      const results = [];
+
+      for (const backupMode of ["ot5", "ot6"]) {
+        const state = getState(interaction.guild.id, backupMode);
+
+        if (!state.backupMessageId) continue;
+
+        state.backupOpen = true;
+
+        saveDB();
+
+        await refreshBackups(interaction.guild, backupMode);
+
+        results.push(PANELS[backupMode].title);
+      }
+
+      return interaction.editReply(
+        results.length
+          ? `${results.join(" and ")} backup claiming is now OPEN!`
+          : "Send a backup panel first!"
+      );
+    }
+
+    // SCHEDULE OT5 OR OT6 FOR THE NEXT :52
+    if (
+      command === "scheduleot5open" ||
+      command === "scheduleot6open"
+    ) {
+      const result = await scheduleModeOpening(
+        interaction.guild,
+        mode
+      );
+
+      if (!result.ok) {
+        return interaction.editReply(result.reason);
+      }
+
+      return interaction.editReply(
+        `${PANELS[mode].title} is scheduled to open automatically at **${result.time}** (the next :52)!`
+      );
+    }
+
+    // CANCEL SCHEDULED OPENING
+    if (
+      command === "cancelot5open" ||
+      command === "cancelot6open"
+    ) {
+      const cancelled = await cancelModeOpening(
+        interaction.guild,
+        mode
+      );
+
+      return interaction.editReply(
+        cancelled
+          ? `${PANELS[mode].title} scheduled opening cancelled.`
+          : `There is no scheduled ${PANELS[mode].title} opening.`
+      );
+    }
+
+    // RESET
     if (command === "reset5" || command === "reset6") {
       await resetMode(interaction.guild, mode);
 
       return interaction.editReply(
-        `${PANELS[mode].title} claims have been reset!`
+        `${PANELS[mode].title} member and backup claims have been reset. Both panels are CLOSED.`
       );
     }
   } catch (error) {
@@ -712,7 +1019,7 @@ client.on("interactionCreate", async (interaction) => {
   }
 });
 
-// ================= REGISTER =================
+// ================= REGISTER COMMANDS =================
 
 async function registerCommands() {
   const rest = new REST({ version: "10" }).setToken(TOKEN);
@@ -722,21 +1029,53 @@ async function registerCommands() {
       Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID),
       { body: commands }
     );
+
     console.log("Server commands registered.");
   } else {
     await rest.put(
       Routes.applicationCommands(CLIENT_ID),
       { body: commands }
     );
+
     console.log("Global commands registered.");
+  }
+}
+
+// ================= RESTORE SCHEDULES =================
+
+async function restoreScheduledOpenings() {
+  for (const [guildId, modes] of Object.entries(db.guilds)) {
+    for (const mode of ["ot5", "ot6"]) {
+      const state = modes[mode];
+
+      if (!state || !state.scheduledRolesOpenAt) continue;
+
+      if (!state.rolesMessageId) {
+        state.scheduledRolesOpenAt = null;
+        saveDB();
+        continue;
+      }
+
+      scheduleOpening(
+        guildId,
+        mode,
+        state.scheduledRolesOpenAt
+      );
+
+      console.log(
+        `Restored ${mode.toUpperCase()} scheduled opening.`
+      );
+    }
   }
 }
 
 // ================= START =================
 
-client.once("ready", () => {
+client.once("ready", async () => {
   console.log(`Logged in as ${client.user.tag}`);
   console.log("EYEKONSWORLD OT5 / OT6 bot is online!");
+
+  await restoreScheduledOpenings();
 });
 
 async function start() {
