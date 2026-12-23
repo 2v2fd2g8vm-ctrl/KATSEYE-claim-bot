@@ -26,8 +26,8 @@ for (const key of REQUIRED) {
 const TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
 const GUILD_ID = process.env.GUILD_ID || "";
-const MAIN_IMAGE_URL = "https://i.ibb.co/8n0WcGdf/IMG-4463.jpg";
-const BACKUP_IMAGE_URL = "https://i.ibb.co/zhyC59Sz/IMG-4462.jpg";
+const MAIN_IMAGE_URL = process.env.MAIN_IMAGE_URL || "";
+const BACKUP_IMAGE_URL = process.env.BACKUP_IMAGE_URL || "";
 
 const MEMBERS = [
   { name: "Daniela" },
